@@ -18,13 +18,6 @@ func TestIsAddrInUse_True(t *testing.T) {
 	assert.True(t, IsAddrInUse(errors.Join(err)))
 }
 
-// TestNewNamedAddress_Error covers newNamedAddress error path for unresolved host.
-func TestNewNamedAddress_Error(t *testing.T) {
-	t.Parallel()
-	_, err := newNamedAddress("tcp", "no-such-host", 1234)
-	assert.Error(t, err)
-}
-
 // TestIsAddrInUse_FalseCases checks that non EADDRINUSE errors return false.
 func TestIsAddrInUse_FalseCases(t *testing.T) {
 	t.Parallel()

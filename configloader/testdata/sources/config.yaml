@@ -1,0 +1,15 @@
+# The values from ENV, files and secrets
+user: ${SRC_LOGIN}
+env: env://SRC_LOGIN
+# EOL at the end of the file is removed
+file: file://${SRC_CONFIG_DIR}/password.txt
+secret: secret://db-${SRC_ENV}#password
+# inside of a string
+dsn_env: postgres://${env://SRC_LOGIN}@${HOSTNAME_NOT_SET}db/
+dsn_file: postgres://app:${file://testdata/sources/password.txt}@db/
+dsn_secret: postgres://app:${secret://db#password}@db/
+# a variable may have the source
+indirect: ${SRC_INDIRECT}
+# not variables
+literal: ^\d+$ $5 $SRC_LOGIN
+mixed: ${SRC_LOGIN} costs $5 and not $SRC_LOGIN

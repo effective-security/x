@@ -2,7 +2,6 @@ package configloader
 
 import (
 	"fmt"
-	"os"
 	"strings"
 	"testing"
 
@@ -106,8 +105,8 @@ func TestLoadYAMLWithOverride(t *testing.T) {
 	f, err := NewFactory(nil, []string{"testdata/override"}, "TEST_")
 	require.NoError(t, err)
 
-	os.Setenv("TEST_HOSTNAME", "UNIT_TEST")
-	os.Setenv("NODENAME", "UNIT_TEST")
+	t.Setenv("TEST_HOSTNAME", "UNIT_TEST")
+	t.Setenv("NODENAME", "UNIT_TEST")
 
 	f.WithOverride("custom_list.yaml")
 	f.WithEnvironment("test2")

@@ -1,0 +1,2 @@
+environment: ${ENVT_STAGE}
+dir: /data/${ENVIRONMENT}/${ENVT_ENVIRONMENT_UPPERCASE}

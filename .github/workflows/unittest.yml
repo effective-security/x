@@ -87,6 +87,9 @@ jobs:
       - name: UnitTest
         run: make build covtest
 
+      - name: UnitTest of submodules
+        run: make test-submodules
+
       - name: Generate covarege Status
         if: github.event_name == 'pull_request' && github.actor != 'dependabot[bot]' && needs.detect-noop.outputs.should_skip != 'true'
         run: |
@@ -112,22 +115,25 @@ jobs:
 
       - name: set-tag
         run: |
-          VERSION=$(cat .VERSION).$(git rev-list --count HEAD)
+          if [ "${GITHUB_REF_TYPE}" = "tag" ]; then
+            VERSION=${GITHUB_REF_NAME}
+          else
+            VERSION=$(cat .VERSION).$(git rev-list --count HEAD)
+          fi
           echo "VERSION: ${VERSION}"
           echo "DIST_VERSION=${VERSION}" >> $GITHUB_ENV
           echo "git tag ${VERSION}"
           echo "should_skip: ${{steps.version-changed.outputs.should_skip}}"
 
+      # Also runs for a v* tag that was pushed from outside of this workflow, such as
+      # by the release train, to create the tags of the modules in subfolders.
       - name: Create Tag
-        if: github.ref == 'refs/heads/main' && github.event_name == 'push' && steps.version-changed.outputs.should_skip != 'true'
+        if: >-
+          startsWith(github.ref, 'refs/tags/v') ||
+          (github.ref == 'refs/heads/main' && github.event_name == 'push' && steps.version-changed.outputs.should_skip != 'true')
         uses: actions/github-script@v9
         with:
           script: |
-            const {DIST_VERSION} = process.env          
-            github.rest.git.createRef({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                ref: `refs/tags/${DIST_VERSION}`,
-                sha: context.sha
-            })
+            const createTags = require('./.github/scripts/create-tags.js')
+            await createTags({github, context, core}, process.env.DIST_VERSION)
 

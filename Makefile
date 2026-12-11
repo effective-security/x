@@ -4,13 +4,16 @@ BUILD_FLAGS=
 # -test.v -race
 TEST_FLAGS=
 
+# Go modules with own go.mod, ./... of the root module does not include them
+SUBMODULES=configloader/awssm configloader/gcpsm
+
 .PHONY: *
 
 .SILENT:
 
 default: help
 
-all: clean tools generate covtest
+all: clean tools generate covtest test-submodules
 
 #
 # clean produced files
@@ -28,3 +31,9 @@ tools:
 
 build:
 	echo "nothing to build yet"
+
+test-submodules:
+	for m in ${SUBMODULES}; do \
+		echo "Testing in $$m"; \
+		(cd $$m && go vet ./... && go test ${TEST_FLAGS} ${TEST_RACEFLAG} ./...) || exit 1; \
+	done

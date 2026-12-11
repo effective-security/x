@@ -12,3 +12,5 @@ debug
 debug.test
 .vscode/launch.json
 .aider*
+
+INTENT.md

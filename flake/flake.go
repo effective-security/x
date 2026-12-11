@@ -9,6 +9,7 @@ package flake
 
 import (
 	"hash/fnv"
+	"math/rand/v2"
 	"net"
 	"os"
 	"sync"
@@ -26,7 +27,8 @@ type IDGenerator interface {
 	NextID() uint64
 }
 
-// DefaultIDGenerator for the app
+// DefaultIDGenerator for the app. It must not be replaced after it's used:
+// to have another one, use NewIDGenerator and pass it as IDGenerator.
 var DefaultIDGenerator IDGenerator
 
 // NowFunc returns the current time; it's overridden in tests.
@@ -63,7 +65,8 @@ var DefaultStartTime = time.Date(2021, 1, 1, 0, 0, 0, 0, time.UTC).UTC()
 // If MachineID returns an error, Flake is not created.
 // If MachineID is nil, default MachineID is used.
 // Default MachineID returns the lower 16 bits of the first non-loopback
-// interface address. In tests (testing.Testing()), it is FNV-32 of os.Args[0].
+// interface address. If there is none, it's a hash of the host name, or a random
+// number. In tests (testing.Testing()), it is FNV-32 of os.Args[0].
 //
 // CheckMachineID validates the uniqueness of the machine ID.
 // If CheckMachineID returns false, Flake is not created.
@@ -108,7 +111,7 @@ func NewIDGenerator(st Settings) IDGenerator {
 
 	var err error
 	if st.MachineID == nil {
-		sf.machineID, err = defaultMachineID()
+		sf.machineID = defaultMachineID()
 	} else {
 		sf.machineID, err = st.MachineID()
 	}
@@ -201,21 +204,42 @@ func IsTestRun() bool {
 	return testing.Testing()
 }
 
-// NOTE: we don't return error here,
-// as Mac and test containers may not have InterfaceAddrs
-func defaultMachineID() (uint16, error) {
+// NOTE: we don't fail here, as Mac and test containers may not have InterfaceAddrs
+func defaultMachineID() uint16 {
 	if IsTestRun() {
 		id := machineIDFromProgram()
 		logger.KV(xlog.DEBUG, "reason", "test_mode", "program", os.Args[0], "id", id)
-		return id, nil
+		return id
 	}
 
 	as, err := net.InterfaceAddrs()
 	if err != nil {
 		logger.KV(xlog.ERROR, "reason", "InterfaceAddrs", "err", err)
-		return 0, nil
+	}
+	if id, ok := machineIDFromAddrs(as); ok {
+		return id
 	}
 
+	id := machineIDFromHost(os.Hostname())
+	logger.KV(xlog.WARNING, "reason", "no_private_ip", "id", id)
+	return id
+}
+
+// machineIDFromHost returns ID from the host name, or a random one.
+// It's not 0, so that hosts without the network do not have the same ID.
+func machineIDFromHost(hostname string, err error) uint16 {
+	if err == nil && hostname != "" {
+		h := fnv.New32a()
+		h.Write([]byte(hostname))
+		if id := uint16(h.Sum32()); id != 0 {
+			return id
+		}
+	}
+	return 1 + rand.N(uint16(MaskMachineID))
+}
+
+// machineIDFromAddrs returns the lower 16 bits of the first non-loopback address
+func machineIDFromAddrs(as []net.Addr) (uint16, bool) {
 	for _, a := range as {
 		ipnet, ok := a.(*net.IPNet)
 		if !ok || ipnet.IP.IsLoopback() {
@@ -225,11 +249,9 @@ func defaultMachineID() (uint16, error) {
 		last := len(ip)
 		id := (uint16(ip[last-2])<<8 + uint16(ip[last-1])) & uint16(MaskMachineID)
 		//logger.Noticef("machine_id=%d, ip=%v, ip_len=%d", id, ip.String(), last)
-		return id, nil
+		return id, true
 	}
-
-	logger.KV(xlog.ERROR, "reason", "no_private_ip")
-	return 0, nil
+	return 0, false
 }
 
 // Decompose returns a set of Flake ID parts.

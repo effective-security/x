@@ -1,11 +1,15 @@
 package netutil
 
 import (
+	"context"
 	"net"
 	"time"
 
 	"github.com/cockroachdb/errors"
 )
+
+// networkPollInterval is the interval between the checks of the network
+const networkPollInterval = time.Second
 
 // IsPrivateAddress reports whether address is loopback, link-local, or RFC1918/ULA.
 //
@@ -38,18 +42,30 @@ func GetLocalIP() (string, error) {
 	return "", errors.New("unable to resolve local IP address")
 }
 
-// WaitForNetwork will wait until the local IP is available or timeout ocurred
+// WaitForNetwork will wait until the local IP is available or timeout ocurred.
+// To cancel it, use WaitForNetworkContext.
 func WaitForNetwork(d time.Duration) (ipaddr string, err error) {
-	ipaddr, err = GetLocalIP()
-	if err != nil {
-		cutoff := time.Now().Add(d)
-		for cutoff.After(time.Now()) {
-			ipaddr, err = GetLocalIP()
-			if err == nil {
-				break
-			}
-			time.Sleep(time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), d)
+	defer cancel()
+	return WaitForNetworkContext(ctx)
+}
+
+// WaitForNetworkContext will wait until the local IP is available or ctx is done.
+// The IP is checked at least once, even if ctx is already done.
+func WaitForNetworkContext(ctx context.Context) (ipaddr string, err error) {
+	return waitForIP(ctx, GetLocalIP)
+}
+
+func waitForIP(ctx context.Context, getIP func() (string, error)) (string, error) {
+	for {
+		ip, err := getIP()
+		if err == nil {
+			return ip, nil
+		}
+		select {
+		case <-ctx.Done():
+			return "", errors.Wrapf(ctx.Err(), "network is not available: %s", err.Error())
+		case <-time.After(networkPollInterval):
 		}
 	}
-	return
 }

@@ -47,15 +47,15 @@ func Test_SaveConfigWithSchema_file(t *testing.T) {
 func Test_ConfigWithSchema_Secret(t *testing.T) {
 	cfg := "secret://key1"
 
-	configloader.SecretProviderInstance = nil
+	setSecretProvider(t, nil)
 	_, err := configloader.ResolveValue(cfg)
 	assert.EqualError(t, err, "secret loader not provided: unable to expand: secret://key1")
 
-	configloader.SecretProviderInstance = &mockSecret{
+	setSecretProvider(t, &mockSecret{
 		secrets: map[string]string{
 			"key1": "value1",
 		},
-	}
+	})
 
 	val, err := configloader.ResolveValue(cfg)
 	require.NoError(t, err)
@@ -143,19 +143,19 @@ func Test_Unmarshal(t *testing.T) {
 }
 
 func Test_UnmarshalAndExpand(t *testing.T) {
-	configloader.SecretProviderInstance = nil
+	setSecretProvider(t, nil)
 	t.Setenv("NODENAME", "")
 
 	v := new(config)
 	err := configloader.UnmarshalAndExpand("testdata/test_config.yaml", v)
 	assert.EqualError(t, err, "environment variable not set: NODENAME")
 
-	configloader.SecretProviderInstance = &mockSecret{
+	setSecretProvider(t, &mockSecret{
 		secrets: map[string]string{
 			"secret1": "api-key1",
 			"secret2": "api-key2",
 		},
-	}
+	})
 	t.Setenv("NODENAME", "cluster1")
 
 	v = new(config)

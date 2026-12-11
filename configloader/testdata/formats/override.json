@@ -1,0 +1,6 @@
+{
+	"environment": "prod",
+	"tags": ["${ENVIRONMENT}"],
+	"server": {"port": 9090},
+	"limits": {"disk": 10}
+}

@@ -37,10 +37,5 @@ jobs:
         uses: actions/github-script@v9
         with:
           script: |
-            const {DIST_VERSION} = process.env          
-            github.rest.git.createRef({
-                owner: context.repo.owner,
-                repo: context.repo.repo,
-                ref: `refs/tags/${DIST_VERSION}`,
-                sha: context.sha
-            })
+            const createTags = require('./.github/scripts/create-tags.js')
+            await createTags({github, context, core}, process.env.DIST_VERSION)

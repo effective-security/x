@@ -1,25 +1,43 @@
 package configloader
 
 import (
+	"cmp"
+	"io/fs"
+	"maps"
 	"os"
 	"os/user"
 	"path/filepath"
+	"reflect"
 	"strings"
+	"sync"
 
 	"github.com/cockroachdb/errors"
 	"github.com/effective-security/x/fileutil/resolve"
 	"github.com/effective-security/x/netutil"
 	"github.com/effective-security/xlog"
-	"github.com/oleiade/reflections"
 	yamlcfg "go.uber.org/config"
 	"gopkg.in/yaml.v3"
 )
 
 var logger = xlog.NewPackageLogger("github.com/effective-security/x", "configloader")
 
-const unknownUserName = "unknown"
+const (
+	unknownUserName  = "unknown"
+	hostmapSuffix    = ".hostmap"
+	environmentField = "Environment"
 
-// Factory is used to create Configuration instance
+	// names of the variables
+	varHostname             = "HOSTNAME"
+	varNodename             = "NODENAME"
+	varLocalIP              = "LOCALIP"
+	varUser                 = "USER"
+	varNormalizedUser       = "NORMALIZED_USER"
+	varEnvironment          = "ENVIRONMENT"
+	varEnvironmentUppercase = "ENVIRONMENT_UPPERCASE"
+	varConfigDir            = "CONFIG_DIR"
+)
+
+// Factory loads configuration files. It is not safe for concurrent use.
 type Factory struct {
 	nodeInfo    netutil.NodeInfo
 	envPrefix   string
@@ -28,10 +46,22 @@ type Factory struct {
 	searchDirs  []string
 	user        *string
 
-	secrets SecretProvider
+	secrets  SecretProvider
+	readFile FileReader
 }
 
-// NewFactory returns new configuration factory
+// exportedDirs has the values of CONFIG_DIR variables set by Load,
+// to tell them from the values set by the user.
+var (
+	exportedDirs     = map[string]string{}
+	exportedDirsLock sync.Mutex
+)
+
+// NewFactory returns new configuration factory.
+// If nodeInfo is nil, then it's created for the current host.
+// searchDirs are the folders to look for config files with a relative name.
+// envPrefix selects the environment variables available for interpolation,
+// for example MYAPP_
 func NewFactory(nodeInfo netutil.NodeInfo, searchDirs []string, envPrefix string) (*Factory, error) {
 	var err error
 	if nodeInfo == nil {
@@ -48,19 +78,28 @@ func NewFactory(nodeInfo netutil.NodeInfo, searchDirs []string, envPrefix string
 	}, nil
 }
 
-// WithSecretProvider allows to specify secret provider
+// WithSecretProvider allows to specify provider for secret:// values
 func (f *Factory) WithSecretProvider(p SecretProvider) *Factory {
 	f.secrets = p
 	return f
 }
 
-// WithOverride allows to specify additional override config file
+// WithFileReader allows to restrict the files that file:// values can read,
+// see FilesIn. By default, any file can be read.
+func (f *Factory) WithFileReader(r FileReader) *Factory {
+	f.readFile = r
+	return f
+}
+
+// WithOverride allows to specify additional override config file.
+// It's applied last, and a relative name is resolved against searchDirs.
 func (f *Factory) WithOverride(file string) *Factory {
 	f.overrideCfg = file
 	return f
 }
 
-// WithEnvironment allows to override environment in Configuration
+// WithEnvironment allows to override environment in Configuration.
+// It sets ${ENVIRONMENT} variable and Environment field, if config has one.
 func (f *Factory) WithEnvironment(environment string) *Factory {
 	f.environment = environment
 	return f
@@ -92,6 +131,9 @@ func (f *Factory) Load(configFile string, config any) (absConfigFile string, err
 
 // LoadForHostName will load the configuration from the named config file for specified host name,
 // apply any overrides, and resolve relative directory locations.
+//
+// The format is selected by the file extension: .json, .toml, or YAML for any other.
+// For all formats, the config must have `yaml` tags, and an unknown key is an error.
 func (f *Factory) LoadForHostName(configFile, hostnameOverride string, config any) (absConfigFile string, err error) {
 	logger.KV(xlog.TRACE, "cfg", configFile, "hostname", hostnameOverride)
 
@@ -107,28 +149,46 @@ func (f *Factory) LoadForHostName(configFile, hostnameOverride string, config an
 		return "", err
 	}
 
-	environment := f.environment
-	if environment != "" {
-		// ignore error as Environment may not exist in the config
-		_ = reflections.SetField(config, "Environment", environment)
-	} else if value, err := reflections.GetField(config, "Environment"); err == nil {
-		if s, ok := value.(string); ok {
-			environment = s
-		}
-	}
+	variables := f.getVariableValues()
 
-	variables := f.getVariableValues(environment)
-
-	envName := f.envPrefix + "CONFIG_DIR"
-	if variables[envName] == "" {
-		variables[envName] = baseDir
-		os.Setenv(envName, baseDir)
+	envName := f.envPrefix + varConfigDir
+	variables[envName], err = exportConfigDir(envName, baseDir)
+	if err != nil {
+		return configFile, err
 	}
 
 	expander := &Expander{
 		Variables:      variables,
 		SecretProvider: f.secrets,
+		ReadFile:       f.readFile,
 	}
+
+	// the environment must be resolved before it's used in other values
+	field, hasField := stringField(config, environmentField)
+	environment := f.environment
+	if environment == "" && hasField {
+		environment = field.String()
+	}
+	environment, err = expander.Expand(environment)
+	if err != nil {
+		return configFile, err
+	}
+	variables[varEnvironment] = environment
+	variables[varEnvironmentUppercase] = strings.ToUpper(environment)
+	if f.envPrefix != "" {
+		// the environment variables of the process win
+		name := f.envPrefix + varEnvironment
+		variables[name] = cmp.Or(variables[name], environment)
+		upper := f.envPrefix + varEnvironmentUppercase
+		variables[upper] = cmp.Or(variables[upper], strings.ToUpper(variables[name]))
+	}
+
+	if hasField {
+		// it's already expanded, and must not be expanded again
+		field.SetString("")
+		defer field.SetString(environment)
+	}
+
 	err = expander.ExpandAll(config)
 	if err != nil {
 		return configFile, err
@@ -137,52 +197,68 @@ func (f *Factory) LoadForHostName(configFile, hostnameOverride string, config an
 	return configFile, nil
 }
 
+// exportConfigDir returns the value of CONFIG_DIR variable: the one set by the
+// user in the environment, or else baseDir.
+//
+// baseDir is also set in the environment, as other config files, loaded by
+// UnmarshalAndExpand, may use the variable. It's set only by the first Load.
+func exportConfigDir(envName, baseDir string) (string, error) {
+	// the variable and the map must be changed together
+	exportedDirsLock.Lock()
+	defer exportedDirsLock.Unlock()
+
+	val := os.Getenv(envName)
+	if val == "" {
+		if err := os.Setenv(envName, baseDir); err != nil {
+			return "", errors.Wrapf(err, "unable to set %s", envName)
+		}
+		exportedDirs[envName] = baseDir
+		return baseDir, nil
+	}
+	if exportedDirs[envName] == val {
+		// it's the folder of another config
+		return baseDir, nil
+	}
+	return val, nil
+}
+
+// stringField returns a settable field of string kind,
+// or false if obj does not have it.
+func stringField(obj any, name string) (reflect.Value, bool) {
+	v := reflect.Indirect(reflect.ValueOf(obj))
+	if v.Kind() != reflect.Struct {
+		return reflect.Value{}, false
+	}
+	sf, ok := v.Type().FieldByName(name)
+	if !ok {
+		return reflect.Value{}, false
+	}
+	field, err := v.FieldByIndexErr(sf.Index)
+	if err != nil {
+		// the field is in embedded struct, which is nil
+		return reflect.Value{}, false
+	}
+	return field, field.Kind() == reflect.String && field.CanSet()
+}
+
 // Hostmap provides overrides info
 type Hostmap struct {
 	// Override is a map of host name to file location
 	Override map[string]string
 }
 
-// Load will attempt to load the configuration from the supplied filename.
-// Overrides defined in the config file will be applied based on the hostname
-// the hostname used is dervied from [in order]
-//  1. the hostnameOverride parameter if not ""
-//  2. the value of the Environment variable in envKeyName, if not ""
-//  3. the OS supplied hostname
+// load will attempt to load the configuration from the supplied filename.
+// Then the overrides are applied, in order: for the host from the hostmap
+// file, and the one specified by WithOverride.
 func (f *Factory) load(configFilename, hostnameOverride, baseDir string, config any) error {
-	var err error
-	ops := []yamlcfg.YAMLOption{yamlcfg.File(configFilename)}
+	files := []string{configFilename}
 
-	// load hostmap schema
-	if hmapraw, err := os.ReadFile(configFilename + ".hostmap"); err == nil {
-		var hmap Hostmap
-		err = yaml.Unmarshal(hmapraw, &hmap)
-		if err != nil {
-			return errors.Wrapf(err, "failed to load hostmap file")
-		}
-
-		hn := hostnameOverride
-		if hn == "" {
-			if f.envPrefix != "" {
-				hn = os.Getenv(f.envPrefix + "HOSTNAME")
-			}
-			if hn == "" {
-				hn, err = os.Hostname()
-				if err != nil {
-					logger.KV(xlog.ERROR, "reason", "hostname", "err", err)
-				}
-			}
-		}
-
-		if hn != "" && hmap.Override[hn] != "" {
-			override := hmap.Override[hn]
-			override, err = resolve.File(override, baseDir)
-			if err != nil {
-				return errors.WithMessagef(err, "failed to resolve file")
-			}
-			logger.KV(xlog.TRACE, "hostname", hn, "override", override)
-			ops = append(ops, yamlcfg.File(override))
-		}
+	hostCfg, err := f.hostOverride(configFilename, hostnameOverride, baseDir)
+	if err != nil {
+		return err
+	}
+	if hostCfg != "" {
+		files = append(files, hostCfg)
 	}
 
 	if len(f.overrideCfg) > 0 {
@@ -191,7 +267,16 @@ func (f *Factory) load(configFilename, hostnameOverride, baseDir string, config 
 			return err
 		}
 		logger.KV(xlog.TRACE, "override", overrideCfg)
-		ops = append(ops, yamlcfg.File(overrideCfg))
+		files = append(files, overrideCfg)
+	}
+
+	ops := make([]yamlcfg.YAMLOption, 0, len(files))
+	for _, file := range files {
+		src, err := configSource(file)
+		if err != nil {
+			return errors.WithMessage(err, "failed to load configuration")
+		}
+		ops = append(ops, src)
 	}
 
 	provider, err := yamlcfg.NewYAML(ops...)
@@ -207,39 +292,86 @@ func (f *Factory) load(configFilename, hostnameOverride, baseDir string, config 
 	return nil
 }
 
-func (f *Factory) getVariableValues(environment string) map[string]string {
-	ret := map[string]string{
-		"HOSTNAME":              f.nodeInfo.HostName(),
-		"NODENAME":              f.nodeInfo.NodeName(),
-		"LOCALIP":               f.nodeInfo.LocalIP(),
-		"USER":                  f.userName(),
-		"NORMALIZED_USER":       f.normalizedUserName(),
-		"ENVIRONMENT":           environment,
-		"ENVIRONMENT_UPPERCASE": strings.ToUpper(environment),
+// hostOverride returns the override file for the host, as defined in the
+// hostmap file, or an empty string. The hostname is derived from [in order]
+//  1. the hostnameOverride parameter if not ""
+//  2. the value of {envPrefix}HOSTNAME environment variable, if not ""
+//  3. the OS supplied hostname
+func (f *Factory) hostOverride(configFilename, hostnameOverride, baseDir string) (string, error) {
+	hmapraw, err := os.ReadFile(configFilename + hostmapSuffix)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return "", nil
+		}
+		return "", errors.Wrap(err, "failed to read hostmap file")
 	}
 
+	var hmap Hostmap
+	err = yaml.Unmarshal(hmapraw, &hmap)
+	if err != nil {
+		return "", errors.Wrapf(err, "failed to load hostmap file")
+	}
+
+	hn := hostnameOverride
+	if hn == "" && f.envPrefix != "" {
+		hn = os.Getenv(f.envPrefix + varHostname)
+	}
+	if hn == "" {
+		hn, err = os.Hostname()
+		if err != nil {
+			logger.KV(xlog.ERROR, "reason", "hostname", "err", err)
+		}
+	}
+
+	override := hmap.Override[hn]
+	if hn == "" || override == "" {
+		return "", nil
+	}
+	override, err = resolve.File(override, baseDir)
+	if err != nil {
+		return "", errors.WithMessagef(err, "failed to resolve file")
+	}
+	logger.KV(xlog.TRACE, "hostname", hn, "override", override)
+	return override, nil
+}
+
+// getVariableValues returns the variables for interpolation,
+// except the environment, which depends on them.
+func (f *Factory) getVariableValues() map[string]string {
+	builtin := map[string]string{
+		varHostname:       f.nodeInfo.HostName(),
+		varNodename:       f.nodeInfo.NodeName(),
+		varLocalIP:        f.nodeInfo.LocalIP(),
+		varUser:           f.userName(),
+		varNormalizedUser: f.normalizedUserName(),
+	}
+	ret := maps.Clone(builtin)
+
 	if len(f.envPrefix) > 0 {
-		for k, v := range ret {
-			ret[f.envPrefix+k] = v
+		for _, x := range os.Environ() {
+			env, val, _ := strings.Cut(x, "=")
+			if strings.HasPrefix(env, f.envPrefix) {
+				logger.KV(xlog.DEBUG, "set", env)
+				ret[env] = val
+			}
 		}
 
-		for _, x := range os.Environ() {
-			kvp := strings.SplitN(x, "=", 2)
-
-			env, val := kvp[0], kvp[1]
-			if strings.HasPrefix(env, f.envPrefix) {
-				if _, ok := ret[env]; !ok {
-					logger.KV(xlog.DEBUG, "set", env)
-					ret[env] = val
-				}
-			}
+		// the prefixed copies, unless they are set in the environment
+		if user := ret[f.envPrefix+varUser]; user != "" {
+			builtin[varNormalizedUser] = normalizeUserName(user)
+		}
+		for k, v := range builtin {
+			name := f.envPrefix + k
+			ret[name] = cmp.Or(ret[name], v)
 		}
 	}
 
 	return ret
 }
 
-// ResolveConfigFile returns absolute path for the config file
+// ResolveConfigFile returns absolute path for the config file, and its base
+// folder: the search folder where the file was found, or the folder of the
+// file if it's already absolute. It panics if configFile is empty.
 func (f *Factory) ResolveConfigFile(configFile string) (absConfigFile, baseDir string, err error) {
 	if configFile == "" {
 		panic("config file not provided!")
@@ -253,17 +385,19 @@ func (f *Factory) ResolveConfigFile(configFile string) (absConfigFile, baseDir s
 		return
 	}
 
-	for _, absDir := range f.searchDirs {
+	for _, dir := range f.searchDirs {
+		absDir, err := filepath.Abs(dir)
+		if err != nil {
+			return "", "", errors.WithMessagef(err, "unable to resolve directory: %q", dir)
+		}
 		absConfigFile, err = resolve.File(configFile, absDir)
 		if err == nil && absConfigFile != "" {
-			baseDir = absDir
 			logger.KV(xlog.DEBUG, "resolved", absConfigFile)
-			return
+			return absConfigFile, absDir, nil
 		}
 	}
 
-	err = errors.Errorf("file %q not found in [%s]", configFile, strings.Join(f.searchDirs, ","))
-	return
+	return "", "", errors.Errorf("file %q not found in [%s]", configFile, strings.Join(f.searchDirs, ","))
 }
 
 func (f *Factory) userName() string {
@@ -275,8 +409,11 @@ func (f *Factory) userName() string {
 }
 
 func (f *Factory) normalizedUserName() string {
-	username := f.userName()
-	return strings.ReplaceAll(username, ".", "")
+	return normalizeUserName(f.userName())
+}
+
+func normalizeUserName(name string) string {
+	return strings.ReplaceAll(name, ".", "")
 }
 
 func userName() string {

@@ -2,7 +2,6 @@ package configloader
 
 import (
 	"encoding/json"
-	"io"
 	"os"
 	"strings"
 
@@ -18,8 +17,8 @@ const (
 	// SecretSource specifies to load config from a secret manager
 	SecretSource = "secret://"
 
-	// defaultConfigFileMode is owner read/write only; configs often hold secrets.
-	defaultConfigFileMode = 0o600
+	// eol are the characters removed from the end of a file
+	eol = "\r\n"
 )
 
 // SecretProvider is an interface to provide secrets
@@ -27,71 +26,104 @@ type SecretProvider interface {
 	GetSecret(name string) (string, error)
 }
 
-// SecretProviderInstance is a global instance of SecretLoader
+// SecretProviderInstance is the process-global SecretProvider used by
+// ExpandAll, UnmarshalAndExpand and ResolveValue. Factory does not use it,
+// see Factory.WithSecretProvider. It must be set before any of them is called,
+// as it's not protected from concurrent use. Prefer Expander, which has its own.
 var SecretProviderInstance SecretProvider
 
-// ResolveValue returns value loaded from file:// or env://
-// If val does not start with file:// or env://, then the value is returned as is
+// ResolveValue returns value loaded from file://, env:// or secret://,
+// using SecretProviderInstance for secrets.
+// Any other value is returned as is.
 func ResolveValue(val string) (string, error) {
 	return ResolveValueWithSecrets(val, SecretProviderInstance)
 }
 
-// ResolveValue returns value loaded from file:// or env://
-// If val does not start with file:// or env://, then the value is returned as is
+// ResolveValueWithSecrets returns value loaded from file://, env:// or secret://,
+// using the specified loader for secrets.
+// See Expander.ResolveValue.
 func ResolveValueWithSecrets(val string, loader SecretProvider) (string, error) {
-	if strings.HasPrefix(val, FileSource) {
-		fn := strings.TrimPrefix(val, FileSource)
-		f, err := os.ReadFile(fn)
+	e := Expander{SecretProvider: loader}
+	return e.ResolveValue(val)
+}
+
+// ResolveValue returns value loaded from file://, env:// or secret://.
+// Any other value is returned as is, and ${} is not expanded.
+//
+// New line characters at the end of the file are removed, and a relative file
+// name is resolved from the current directory.
+// An environment variable that is not set, or is empty, is an error.
+func (f *Expander) ResolveValue(val string) (string, error) {
+	if name, ok := strings.CutPrefix(val, FileSource); ok {
+		read := f.ReadFile
+		if read == nil {
+			read = readFile
+		}
+		data, err := read(name)
 		if err != nil {
-			return val, errors.WithStack(err)
+			return val, err
 		}
-		// file content
-		val = string(f)
-	} else if strings.HasPrefix(val, EnvSource) {
-		env := strings.TrimPrefix(val, EnvSource)
-		// ENV content
-		val = os.Getenv(env)
-		if val == "" {
-			return "", errors.Errorf("environment variable not set: %s", env)
+		return strings.TrimRight(string(data), eol), nil
+	}
+
+	if name, ok := strings.CutPrefix(val, EnvSource); ok {
+		env := os.Getenv(name)
+		if env == "" {
+			return "", errors.Errorf("environment variable not set: %s", name)
 		}
-	} else if strings.HasPrefix(val, SecretSource) {
-		if loader == nil {
+		return env, nil
+	}
+
+	if name, ok := strings.CutPrefix(val, SecretSource); ok {
+		if f.SecretProvider == nil {
 			return "", errors.Errorf("secret loader not provided: unable to expand: %s", val)
 		}
-		name := strings.TrimPrefix(val, SecretSource)
-		sec, err := loader.GetSecret(name)
+		sec, err := f.SecretProvider.GetSecret(name)
 		if err != nil {
 			return val, errors.WithMessagef(err, "unable to load secret: %s", name)
 		}
-		val = sec
+		return sec, nil
 	}
 
 	return val, nil
 }
 
-// UnmarshalAndExpand load JSON or YAML file to an interface and expands variables
+// UnmarshalAndExpand loads JSON, TOML or YAML file to an interface and expands variables.
+// See Unmarshal and ExpandAll.
 func UnmarshalAndExpand(file string, v any) error {
+	e := Expander{SecretProvider: SecretProviderInstance}
+	return e.UnmarshalAndExpand(file, v)
+}
+
+// UnmarshalAndExpand loads JSON, TOML or YAML file to an interface and expands variables.
+// Unlike the function with the same name, it does not use the global SecretProviderInstance.
+func (f *Expander) UnmarshalAndExpand(file string, v any) error {
 	err := Unmarshal(file, v)
 	if err != nil {
 		return err
 	}
 
-	return ExpandAll(v)
+	return f.ExpandAll(v)
 }
 
-// Unmarshal JSON or YAML file to an interface
+// Unmarshal loads JSON, TOML or YAML file to an interface, without expansion.
+// The format is selected by the file extension: .json, .toml, or YAML for any other.
+// JSON uses `json` tags, TOML and YAML use `yaml` tags.
 func Unmarshal(file string, v any) error {
 	b, err := os.ReadFile(file)
 	if err != nil {
 		return errors.WithMessagef(err, "unable to read file")
 	}
 
-	if strings.HasSuffix(file, ".json") {
+	switch fileExt(file) {
+	case extJSON:
 		err = json.Unmarshal(b, v)
 		if err != nil {
 			return errors.WithMessagef(err, "unable parse JSON: %s", file)
 		}
-	} else {
+	case extTOML:
+		return unmarshalTOML(file, b, v)
+	default:
 		err = yaml.Unmarshal(b, v)
 		if err != nil {
 			return errors.WithMessagef(err, "unable parse YAML: %s", file)
@@ -100,13 +132,18 @@ func Unmarshal(file string, v any) error {
 	return nil
 }
 
-// Marshal saves object to file
+// Marshal saves object to file, readable only by its owner.
+// The file is replaced, and is not changed if there is an error.
+// The format is selected by the file extension, as in Unmarshal.
 func Marshal(fn string, value any) error {
 	var data []byte
 	var err error
-	if strings.HasSuffix(fn, ".json") {
+	switch fileExt(fn) {
+	case extJSON:
 		data, err = json.MarshalIndent(value, "", "  ")
-	} else {
+	case extTOML:
+		data, err = marshalTOML(value)
+	default:
 		data, err = yaml.Marshal(value)
 	}
 
@@ -115,32 +152,4 @@ func Marshal(fn string, value any) error {
 	}
 
 	return writeConfigFile(fn, data)
-}
-
-func writeConfigFile(name string, data []byte) (retErr error) {
-	file, err := os.OpenFile(name, os.O_WRONLY|os.O_CREATE, defaultConfigFileMode)
-	if err != nil {
-		return errors.Wrapf(err, "unable to open config file %s", name)
-	}
-	defer func() {
-		if err := file.Close(); err != nil && retErr == nil {
-			retErr = errors.Wrapf(err, "unable to close config file %s", name)
-		}
-	}()
-
-	if err := file.Chmod(defaultConfigFileMode); err != nil {
-		return errors.Wrapf(err, "unable to set config file permissions for %s", name)
-	}
-	if err := file.Truncate(0); err != nil {
-		return errors.Wrapf(err, "unable to truncate config file %s", name)
-	}
-	if _, err := file.Seek(0, io.SeekStart); err != nil {
-		return errors.Wrapf(err, "unable to seek config file %s", name)
-	}
-	if n, err := file.Write(data); err != nil {
-		return errors.Wrapf(err, "unable to write config file %s", name)
-	} else if n != len(data) {
-		return errors.Wrapf(io.ErrShortWrite, "unable to write complete config file %s", name)
-	}
-	return nil
 }

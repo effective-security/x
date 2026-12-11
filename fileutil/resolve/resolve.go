@@ -2,15 +2,19 @@ package resolve
 
 import (
 	"os"
+	"os/user"
 	"path/filepath"
+	"strings"
 
 	"github.com/cockroachdb/errors"
-	"github.com/mitchellh/go-homedir"
 )
+
+// dirMode is the mode of created directories: only for the owner
+const dirMode = 0o700
 
 // Directory returns the absolute directory name relative to baseDir.
 // If the directory does not exist and create is false, a "not found" error
-// is returned.
+// is returned, otherwise it's created with 0700 mode.
 func Directory(dir string, baseDir string, create bool) (resolved string, err error) {
 	if dir == "" {
 		return dir, nil
@@ -22,7 +26,7 @@ func Directory(dir string, baseDir string, create bool) (resolved string, err er
 	}
 	if _, err := os.Stat(resolved); os.IsNotExist(err) {
 		if create {
-			if err = os.MkdirAll(resolved, 0744); err != nil {
+			if err = os.MkdirAll(resolved, dirMode); err != nil {
 				return "", errors.Wrapf(err, "failed to create dir: %q", resolved)
 			}
 		} else {
@@ -55,6 +59,7 @@ func File(file string, baseDir string) (resolved string, err error) {
 // It replaces ${var} or $var in the string according to the values
 // of the current environment variables. References to undefined
 // variables are replaced by the empty string.
+// ~user is not supported, and is returned as is.
 func ExpandPath(file string) string {
 	if file == "" {
 		return file
@@ -64,6 +69,25 @@ func ExpandPath(file string) string {
 	file = os.ExpandEnv(file)
 
 	// Then resolve ~.
-	file, _ = homedir.Expand(file)
-	return file
+	rest, ok := strings.CutPrefix(file, "~")
+	if !ok || (rest != "" && !os.IsPathSeparator(rest[0])) {
+		return file
+	}
+	home := homeDir()
+	if home == "" {
+		return file
+	}
+	return filepath.Join(home, rest)
+}
+
+// homeDir returns the home folder, or an empty string
+func homeDir() string {
+	if home, err := os.UserHomeDir(); err == nil {
+		return home
+	}
+	// HOME may be not set, for example in a service
+	if u, err := user.Current(); err == nil {
+		return u.HomeDir
+	}
+	return ""
 }

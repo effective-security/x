@@ -22,7 +22,7 @@ Installation
 ------------
 
 ```
-go get github.com/effective-security/porto/pkg/flake
+go get github.com/effective-security/x/flake
 ```
 
 Usage
@@ -51,7 +51,10 @@ type Settings struct {
 - MachineID returns the unique ID of the Flake instance.
   If MachineID returns an error, Flake will panic.
   If MachineID is nil, default MachineID is used.
-  Default MachineID returns the lower 8 bits of the private IP address.
+  Default MachineID returns the lower 16 bits of the first non-loopback IP address.
+  If there is none, it's a hash of the host name, or a random number if the name is not known.
+  The default is not guaranteed to be unique: specify MachineID if the hosts are in different
+  networks with the same lower 16 bits.
 
 - CheckMachineID validates the uniqueness of the machine ID.
   If CheckMachineID returns false, Flake will panic.

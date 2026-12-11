@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/cockroachdb/errors"
 	"github.com/effective-security/x/enum"
 	"github.com/effective-security/xlog"
 )
@@ -218,7 +219,29 @@ func IntSlice(v any) []int {
 	}
 }
 
-// Bool returns bool value
+// ParseBool returns bool value from true, 1, yes, or false, 0, no,
+// in any case. Any other value is an error.
+func ParseBool(s string) (bool, error) {
+	val, ok := parseBool(s)
+	if !ok {
+		return false, errors.Errorf("bool value must be true, 1, yes, false, 0 or no but got %q", s)
+	}
+	return val, nil
+}
+
+func parseBool(s string) (val, ok bool) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "true", "1", "yes":
+		return true, true
+	case "false", "0", "no":
+		return false, true
+	default:
+		return false, false
+	}
+}
+
+// Bool returns bool value. A string is parsed as in ParseBool,
+// and any value that can't be parsed is false.
 func Bool(v any) bool {
 	if v == nil {
 		return false
@@ -227,7 +250,8 @@ func Bool(v any) bool {
 	case bool:
 		return tv
 	case string:
-		return tv == "true" || tv == "yes"
+		val, _ := parseBool(tv)
+		return val
 	case []any:
 		if len(tv) > 0 {
 			return Bool(v.([]any)[0])
@@ -522,7 +546,34 @@ func IsMap(value any) bool {
 	return kind == reflect.Map
 }
 
-// JSON returns the value as a JSON string
+// JSONErr returns the value as a JSON string, as JSON does,
+// or an error if the value can't be encoded.
+func JSONErr(value any) (string, error) {
+	if value == nil {
+		return "", nil
+	}
+	b, err := json.Marshal(value)
+	if err != nil {
+		return "", errors.WithMessage(err, "unable to encode JSON")
+	}
+	return string(b), nil
+}
+
+// JSONIndentErr returns the value as a JSON string with indentation,
+// as JSONIndent does, or an error if the value can't be encoded.
+func JSONIndentErr(value any) (string, error) {
+	if value == nil {
+		return "", nil
+	}
+	b, err := json.MarshalIndent(value, "", "  ")
+	if err != nil {
+		return "", errors.WithMessage(err, "unable to encode JSON")
+	}
+	return string(b), nil
+}
+
+// JSON returns the value as a JSON string, or an empty string if it can't be
+// encoded. See JSONErr.
 func JSON(value any) string {
 	if value == nil {
 		return ""
@@ -531,7 +582,8 @@ func JSON(value any) string {
 	return string(b)
 }
 
-// JSONIndent returns the value as a JSON string with indentation
+// JSONIndent returns the value as a JSON string with indentation,
+// or an empty string if it can't be encoded. See JSONIndentErr.
 func JSONIndent(value any) string {
 	if value == nil {
 		return ""
@@ -590,8 +642,29 @@ func IsEmpty(value any) bool {
 // - returns nil if value is empty
 // - if it's a Map, then only non empty values are returned in a map, or nil
 // - if it's a Slice, then only non empty values are returned.
+//
+// false and numeric zeros are empty, see IsEmpty. To keep them, use ShrinkKeepZero.
+//
+// In a map of a specific type, such as map[string][]string, a value is returned
+// unchanged, if the result has another type.
 func Shrink(value any) any {
-	if IsEmpty(value) {
+	return shrink(value, IsEmpty)
+}
+
+// ShrinkKeepZero removes empty values recursively, as Shrink does,
+// but only nil, empty strings and empty collections are removed.
+// false, numeric zeros and structs are kept.
+func ShrinkKeepZero(value any) any {
+	return shrink(value, isBlank)
+}
+
+// isBlank returns true for nil, empty strings and empty collections
+func isBlank(value any) bool {
+	return value == nil || skipEmptyAdd(value)
+}
+
+func shrink(value any, isEmpty func(any) bool) any {
+	if isEmpty(value) {
 		return nil
 	}
 
@@ -602,14 +675,14 @@ func Shrink(value any) any {
 		if v.IsNil() {
 			return nil
 		}
-		return Shrink(v.Elem().Interface())
+		return shrink(v.Elem().Interface(), isEmpty)
 	}
 
 	switch v.Kind() {
 	case reflect.Map:
 		// Handle map[string]any specifically for MapAny compatibility
 		if mapVal, ok := value.(map[string]any); ok {
-			shrunk := MapAny(mapVal).Shrink()
+			shrunk := MapAny(mapVal).shrink(isEmpty)
 			if shrunk == nil {
 				return nil
 			}
@@ -619,7 +692,7 @@ func Shrink(value any) any {
 
 		// Handle MapAny type directly
 		if mapAny, ok := value.(MapAny); ok {
-			shrunk := mapAny.Shrink()
+			shrunk := mapAny.shrink(isEmpty)
 			if shrunk == nil {
 				return nil
 			}
@@ -634,10 +707,16 @@ func Shrink(value any) any {
 			if !val.IsValid() {
 				continue
 			}
-			shrunkVal := Shrink(val.Interface())
-			if shrunkVal != nil {
-				newMap.SetMapIndex(key, reflect.ValueOf(shrunkVal))
+			shrunkVal := shrink(val.Interface(), isEmpty)
+			if shrunkVal == nil {
+				continue
 			}
+			newVal := reflect.ValueOf(shrunkVal)
+			if !newVal.Type().AssignableTo(v.Type().Elem()) {
+				// the type was changed, for example from []string to []any
+				newVal = val
+			}
+			newMap.SetMapIndex(key, newVal)
 		}
 		if newMap.Len() == 0 {
 			return nil
@@ -651,7 +730,7 @@ func Shrink(value any) any {
 			if !elem.IsValid() {
 				continue
 			}
-			shrunkElem := Shrink(elem.Interface())
+			shrunkElem := shrink(elem.Interface(), isEmpty)
 			if shrunkElem != nil {
 				newSlice = append(newSlice, shrunkElem)
 			}

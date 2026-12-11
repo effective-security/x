@@ -34,8 +34,17 @@ type Reloader struct {
 	closed         bool
 }
 
-// NewReloader return an instance of the file re-loader
+// NewReloader return an instance of the file re-loader.
+// It returns an error if filePath is empty, or checkInterval is not positive.
+// The file may not exist yet, and onChangedFunc may be nil.
 func NewReloader(filePath string, checkInterval time.Duration, onChangedFunc OnChangedFunc) (*Reloader, error) {
+	if filePath == "" {
+		return nil, errors.New("file path is required")
+	}
+	if checkInterval <= 0 {
+		return nil, errors.Errorf("check interval must be positive: %s", checkInterval)
+	}
+
 	stopChan := make(chan struct{})
 	result := &Reloader{
 		filePath:      filePath,

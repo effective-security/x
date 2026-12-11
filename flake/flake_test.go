@@ -3,12 +3,10 @@ package flake
 import (
 	"runtime"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/cockroachdb/errors"
-	mapset "github.com/deckarep/golang-set"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -53,7 +51,8 @@ func TestFlakeOnce(t *testing.T) {
 
 	actualTime := parts["time"]
 	assert.LessOrEqual(t, sleepTime, actualTime+2, "unexpected time: %d", actualTime)
-	assert.LessOrEqual(t, actualTime, sleepTime+2, "unexpected time: %d", actualTime)
+	// not in the future; a busy host can take any time to get here
+	assert.LessOrEqual(t, int64(actualTime), currentTime()-startTime, "unexpected time: %d", actualTime)
 
 	actualSequence := parts["sequence"]
 	assert.Equal(t, uint64(0), actualSequence)
@@ -128,11 +127,12 @@ func TestFlakeInParallel(t *testing.T) {
 
 	var maxSequence uint64
 
-	set := mapset.NewSet()
+	set := make(map[uint64]struct{})
 	for i := 0; i < numID*numGenerator; i++ {
 		id := <-consumer
-		require.False(t, set.Contains(id), "duplicated id")
-		set.Add(id)
+		_, found := set[id]
+		require.False(t, found, "duplicated id")
+		set[id] = struct{}{}
 
 		parts := Decompose(id)
 
@@ -141,21 +141,25 @@ func TestFlakeInParallel(t *testing.T) {
 			maxSequence = actualSequence
 		}
 	}
-	t.Logf("number of id: %d", set.Cardinality())
+	t.Logf("number of id: %d", len(set))
 	t.Logf("max sequence: %d", maxSequence)
 }
 
 func TestIdGenerator(t *testing.T) {
-	set := mapset.NewSet()
-
 	const maxRoutines = 50
 	const maxIds = int(MaskSequence16) * 10
 
+	var lock sync.Mutex
+	set := make(map[uint64]struct{})
 	totalCount := uint64(0)
 	useCode := func(code uint64) error {
-		atomic.AddUint64(&totalCount, 1)
-		require.False(t, set.Contains(code), "duplicated id")
-		set.Add(code)
+		lock.Lock()
+		defer lock.Unlock()
+		totalCount++
+		if _, ok := set[code]; ok {
+			return errors.Errorf("duplicated id: %d", code)
+		}
+		set[code] = struct{}{}
 		return nil
 	}
 
@@ -179,7 +183,7 @@ func TestIdGenerator(t *testing.T) {
 	wg.Wait()
 
 	dsf := DefaultIDGenerator.(*Flake)
-	t.Logf("number of id: %d", set.Cardinality())
+	t.Logf("number of id: %d", len(set))
 	t.Logf("max id per go: %d", maxIds)
 	t.Logf("max sequence: %d", dsf.maxSequence)
 

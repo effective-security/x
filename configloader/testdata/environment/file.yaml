@@ -1,0 +1,2 @@
+environment: file://${ENVT_CONFIG_DIR}/stage.txt
+dir: /data/${ENVIRONMENT}/${ENVT_ENVIRONMENT_UPPERCASE}

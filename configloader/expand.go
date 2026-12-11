@@ -8,159 +8,155 @@ import (
 	"github.com/cockroachdb/errors"
 )
 
+const (
+	varStart = "${"
+	varEnd   = "}"
+)
+
 // Expander is used to expand variables in the input object
 type Expander struct {
-	Variables      map[string]string
+	// Variables are looked up before the environment variables of the process
+	Variables map[string]string
+	// SecretProvider resolves secret:// values
 	SecretProvider SecretProvider
+	// ReadFile reads file:// values. If it's nil, then any file can be read,
+	// up to 16 MB. See FilesIn.
+	ReadFile FileReader
 }
 
 // ExpandAll replace variables in the input object, using default Expander.
 // The input object must be a pointer to a struct.
 // If secrets are used, SecretProviderInstance must be set.
-// Values that start with env://, file:// or secret:// are resolved.
-// Names inside ${} are looked up in Variables, then os.Getenv; a missing
-// name becomes an empty string, matching os.Expand. After that pass, any
-// remaining "${" is an error (typically a value that expanded to another
-// interpolation). A failed or missing SecretProvider for ${secret://…}
-// is always an error.
+// See Expander.Expand for the syntax.
 func ExpandAll(obj any) error {
 	e := Expander{SecretProvider: SecretProviderInstance}
 	return e.ExpandAll(obj)
 }
 
-// ExpandAll replace variables in the input object
+// ExpandAll replaces variables in all strings of the input object: exported
+// struct fields, slices, arrays, interfaces and map values. Map keys are not
+// expanded. The input object must be a pointer, or a map.
 func (f *Expander) ExpandAll(obj any) error {
-	return f.doSubstituteEnvVars(reflect.ValueOf(obj))
+	return f.expandValue(reflect.ValueOf(obj))
 }
 
-// Expand replace variables in the input string
+// Expand replaces variables in the input string, in two passes.
+//
+// First, each ${NAME} is replaced by the value from Variables, or else from
+// the environment; a missing name becomes an empty string. ${env://NAME},
+// ${file://path} and ${secret://name} are replaced by the resolved value,
+// which must exist. Only the braced form is a variable, $NAME is not.
+// A remaining "${" after that pass is an error: the brace is not closed,
+// it's nested in another one, or the value itself contains "${".
+//
+// Second, if the result starts with env://, file:// or secret://,
+// then it is resolved by ResolveValue.
 func (f *Expander) Expand(s string) (string, error) {
-	var expandErr error
-	if strings.Contains(s, "${") {
-		s = os.Expand(s, func(env string) string {
-			if strings.HasPrefix(env, SecretSource) {
-				if f.SecretProvider == nil {
-					if expandErr == nil {
-						expandErr = errors.Errorf("secret loader not provided: unable to expand: ${%s}", env)
-					}
-					return ""
-				}
-				name := strings.TrimPrefix(env, SecretSource)
-				sec, err := f.SecretProvider.GetSecret(name)
-				if err != nil {
-					if expandErr == nil {
-						expandErr = errors.WithMessagef(err, "unable to load secret: %s", name)
-					}
-					return ""
-				}
-				return sec
-			}
-
-			if va, ok := f.Variables[env]; ok {
-				return va
-			}
-			return os.Getenv(env)
-		})
-		if expandErr != nil {
-			return s, expandErr
-		}
-	}
-
-	if strings.Contains(s, "${") {
-		return s, errors.Errorf("unable to resolve variables: %s", s)
-	}
-
-	s, err := ResolveValueWithSecrets(s, f.SecretProvider)
+	expanded, err := f.interpolate(s)
 	if err != nil {
 		return s, err
 	}
-
-	return s, nil
+	if strings.Contains(expanded, varStart) {
+		// do not report the expanded value, as it may contain secrets
+		return s, errors.Errorf("unable to resolve variables: %s", s)
+	}
+	return f.ResolveValue(expanded)
 }
 
-func (f *Expander) doSubstituteEnvVars(v reflect.Value) error {
-	if v.Kind() == reflect.Pointer {
-		v = v.Elem()
+func (f *Expander) interpolate(s string) (string, error) {
+	var b strings.Builder
+	for {
+		prefix, rest, found := strings.Cut(s, varStart)
+		if !found {
+			break
+		}
+		name, suffix, closed := strings.Cut(rest, varEnd)
+		if !closed || strings.Contains(name, varStart) {
+			// not closed, or nested: keep it, to be reported by Expand
+			break
+		}
+		val, err := f.lookup(name)
+		if err != nil {
+			return "", err
+		}
+		b.WriteString(prefix)
+		b.WriteString(val)
+		s = suffix
 	}
-	if !v.IsValid() {
-		return nil
+	b.WriteString(s)
+	return b.String(), nil
+}
+
+// lookup returns the value for a name inside ${}
+func (f *Expander) lookup(name string) (string, error) {
+	for _, source := range []string{FileSource, EnvSource, SecretSource} {
+		if strings.HasPrefix(name, source) {
+			return f.ResolveValue(name)
+		}
+	}
+	if val, ok := f.Variables[name]; ok {
+		return val, nil
+	}
+	return os.Getenv(name), nil
+}
+
+func (f *Expander) expandValue(v reflect.Value) error {
+	for v.Kind() == reflect.Pointer {
+		v = v.Elem()
 	}
 
 	switch v.Kind() {
 	case reflect.Struct:
 		for i := 0; i < v.NumField(); i++ {
-			if err := f.doSubstituteEnvVars(v.Field(i)); err != nil {
+			if err := f.expandValue(v.Field(i)); err != nil {
 				return err
 			}
 		}
-	case reflect.Slice:
+	case reflect.Slice, reflect.Array:
 		for i := 0; i < v.Len(); i++ {
-			if err := f.doSubstituteEnvVars(v.Index(i)); err != nil {
+			if err := f.expandValue(v.Index(i)); err != nil {
 				return err
 			}
 		}
 	case reflect.String:
-		if v.CanSet() {
-			val, err := f.Expand(v.String())
-			if err != nil {
-				return err
-			}
-			v.SetString(val)
+		if !v.CanSet() {
+			return nil
 		}
-	case reflect.Pointer:
-		if err := f.doSubstituteEnvVars(v.Elem()); err != nil {
+		val, err := f.Expand(v.String())
+		if err != nil {
 			return err
 		}
+		v.SetString(val)
+	case reflect.Interface:
+		if v.IsNil() || !v.CanSet() {
+			return nil
+		}
+		val, err := f.expandCopy(v.Elem())
+		if err != nil {
+			return err
+		}
+		v.Set(val)
 	case reflect.Map:
-		if v.IsNil() {
+		if !v.CanInterface() {
+			// unexported field can't be modified
 			return nil
 		}
 		for _, key := range v.MapKeys() {
-			val := v.MapIndex(key)
-			if !val.IsValid() {
-				continue
-			}
-			if err := f.expandMapEntry(v, key, val); err != nil {
+			val, err := f.expandCopy(v.MapIndex(key))
+			if err != nil {
 				return err
 			}
+			v.SetMapIndex(key, val)
 		}
 	default:
 	}
 	return nil
 }
 
-// expandMapEntry expands a map value and writes it back. MapRange / MapIndex
-// values are not addressable, so strings and structs must be copied.
-func (f *Expander) expandMapEntry(m, key, val reflect.Value) error {
-	switch val.Kind() {
-	case reflect.Interface:
-		if val.IsNil() {
-			return nil
-		}
-		return f.expandMapEntry(m, key, val.Elem())
-	case reflect.String:
-		expanded, err := f.Expand(val.String())
-		if err != nil {
-			return err
-		}
-		newVal := reflect.ValueOf(expanded)
-		if newVal.Type() != val.Type() && newVal.CanConvert(val.Type()) {
-			newVal = newVal.Convert(val.Type())
-		}
-		m.SetMapIndex(key, newVal)
-		return nil
-	case reflect.Pointer:
-		return f.doSubstituteEnvVars(val)
-	default:
-		if val.CanAddr() {
-			return f.doSubstituteEnvVars(val)
-		}
-		cpy := reflect.New(val.Type()).Elem()
-		cpy.Set(val)
-		if err := f.doSubstituteEnvVars(cpy); err != nil {
-			return err
-		}
-		m.SetMapIndex(key, cpy)
-		return nil
-	}
+// expandCopy returns an expanded copy of a value in a map or an interface,
+// as such values are not addressable and can't be modified in place.
+func (f *Expander) expandCopy(val reflect.Value) (reflect.Value, error) {
+	cpy := reflect.New(val.Type()).Elem()
+	cpy.Set(val)
+	return cpy, f.expandValue(cpy)
 }

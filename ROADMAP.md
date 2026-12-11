@@ -4,8 +4,7 @@ Bring `github.com/effective-security/x` in line with Go 1.27 and the current
 standard library. Concrete bugs and security issues are in
 [`FINDINGS.md`](FINDINGS.md). This file is the modernization plan.
 
-The module already sets `go 1.27` in `go.mod`. The root README still says
-“Go 1.24 or newer”.
+The module already sets `go 1.27` in `go.mod`.
 
 ---
 
@@ -37,14 +36,13 @@ Current v1 call sites:
 
 2. **`values.FromJSON` / `MapAny.To` / SQL `Scan`**
    New APIs should return errors (v2’s default is the right contract).
-   Keep the swallowing helpers as wrappers, documented, or add
-   `FromJSONStrict`. v2 duplicate-name rejection fixes silent last-key-wins
-   on attacker-controlled JSON.
+   `FromJSONErr` is done, and is the one to use for attacker-controlled JSON.
+   `MapAny.To` and `Scan` remain.
 
 3. **`values.JSON` / `JSONIndent` / `print.JSON`**
-   `jsonv2.Marshal` + `jsontext.WithIndent("\t")` (or `"  "`). Surface
-   marshal errors in new functions (`JSONError`, `print.JSONErr`); leave
-   the silent helpers for compatibility.
+   `jsonv2.Marshal` + `jsontext.WithIndent("\t")` (or `"  "`). The functions
+   with errors (`values.JSONErr`, `print.JSONErr`) are done, on v1 to have the
+   same output.
 
 4. **`canonicaljson`**
    This is the highest-value v2 target. Today it re-encodes with v1
@@ -120,10 +118,8 @@ concrete enum defines them. A small helper type works:
 
 ```go
 type Of[E Values] struct{}
-func (Of[E]) Parse(s string) (E, error)
+func (Of[E]) Parse(s string) (E, error) // ParseStrict
 ```
-
-Use this when adding `Parse` errors (FINDINGS).
 
 ### `format` / `values` coalescing
 
@@ -152,12 +148,8 @@ do not break callers in one cut.
 | `netutil.IsPrivateAddress` | `net.IP.IsPrivate` (1.17) + `IsLoopback` / `IsLinkLocalUnicast` | Thin wrapper |
 | `netutil.IsAddrInUse` | `errors.Is` / `errors.As` | Rewrite |
 | `guid.MustCreate` | `uuid.New` / `uuid.NewV4` / `uuid.NewV7` (1.27) | See §4 |
-| `fileutil/resolve.ExpandPath` | `os.UserHomeDir` + `os.ExpandEnv` | Drop `mitchellh/go-homedir` |
 | `values.StringsCoalesce` | `cmp.Or` (1.22) | Alias |
 | `format.NowFunc` / `flake.NowFunc` | keep (tests) | — |
-
-`github.com/deckarep/golang-set` v1 appears only in `flake` tests. Use
-`map[uint64]struct{}` or `golang-set/v2`.
 
 ---
 
@@ -165,7 +157,7 @@ do not break callers in one cut.
 
 ### `uuid`
 
-`guid.MustCreate` already delegates to `uuid.NewV7().String()`. Keep the
+`guid.MustCreate` already delegates to `uuid.NewV4().String()`. Keep the
 deprecated wrapper for source compatibility and direct new callers to
 `uuid.NewV7` for time-sortable UUIDs or `uuid.NewV4` for random UUIDs.
 The standard functions return values directly, so a parallel `Create`
@@ -190,8 +182,7 @@ instead of `LastIndex` + slice.
 
 ### `net/url.URL.Clone` / `Values.Clone`
 
-`urlutil.GetPublicEndpointURL` should start from `r.URL.Clone()` (or a
-configured public base) instead of assembling a bare `url.URL`.
+Not needed in `urlutil`: the public URL must not have the query of the request.
 
 ### Experimental `simd`
 
@@ -204,17 +195,13 @@ Not a fit. This library is not compute-heavy. Revisit only if
 
 ### `configloader`
 
-- Expand maps correctly (FINDINGS) and support `map[string]any`.
-- Bound `file://` to the config directory; cap read size.
-- Fail closed on secret errors.
-- JSON configs through `Factory.Load` (today only YAML via uber/config).
+- Bound `file://` to a list of folders by default, in a major version. It's
+  optional now: `WithFileReader(FilesIn(...))`.
+- Do not set `CONFIG_DIR` in the environment of the process, in a major version.
 - `context.Context` on `SecretProvider.GetSecret`.
-- Replace `oleiade/reflections` with `reflect` or a small helper; the
-  extra dependency is used for one field.
 
 ### `enum`
 
-- `Parse` that returns `(E, error)` and trims tokens.
 - `TextMarshaler` / `TextUnmarshaler` / `json.Marshaler` so enums work
   with json v2 without per-type boilerplate.
 - Generic method form in §2 if you add a helper type.
@@ -229,7 +216,6 @@ Not a fit. This library is not compute-heavy. Revisit only if
 
 ### `flake`
 
-- Fix `IsTestRun` and machine-ID `0` (FINDINGS).
 - Expose `Decompose` as a struct, not `map[string]uint64`.
 - Optional `NextID() (uint64, error)` beside the panicking API.
 
@@ -245,16 +231,12 @@ Not a fit. This library is not compute-heavy. Revisit only if
 
 ### `netutil`
 
-- `FindFreePort` returns `net.Listener` (or a `ReservePort` API).
-- `WaitForNetwork(ctx)`.
-- Export or delete `namedAddress`.
+- Deprecate `FindFreePort` in favor of `ReservePort`, where it can be used.
 
 ### `print`
 
 - Generic `Register[T]`.
-- `JSON` that uses json v2 and returns `error`.
-- Drop the process-global registry or scope it to a `Printers` value
-  (generic methods on that type).
+- Drop the process-global registry, in favor of `Registry`.
 
 ### `slices`
 
@@ -270,24 +252,19 @@ Not a fit. This library is not compute-heavy. Revisit only if
 
 ### `ticker`
 
-- Reject `every <= 0`.
-- `Stop` that waits; or `Wait()`.
 - Invoke-on-start option (common request; today the first callback is
   tick 1).
 
 ### `urlutil`
 
-- Trusted-proxy option for `X-Forwarded-Proto` / `X-Forwarded-Host`.
-- Allow-list schemes `http`/`https` only.
-- Build from a configured public base URL (`url.URL.Clone`).
+- `X-Forwarded-Host` from a trusted proxy in `PublicEndpoint`.
 
 ### `values`
 
 - Generic `Get` / `Convert` (§2).
 - Honor `json` tags in `FromStruct` (breaking if done in place — add
   `FromStructJSON`).
-- json v2 for `FromJSON` / `Scan` with an error-returning API.
-- `IsEmpty` / `Add` / `Shrink` that do not treat `false` and `0` as empty.
+- json v2 for `Scan`.
 - Align `Time` parsing with `format.ParseStringTime`.
 
 ---
@@ -297,8 +274,8 @@ Not a fit. This library is not compute-heavy. Revisit only if
 1. ~~Security / bug fixes that do not break callers~~ (this change:
    F-CFG-01/03/05/06/07, F-ENUM-01, F-REL-01, F-FMT-*, F-NET-01/02,
    F-PRT-01, F-VAL-01/02/03/05, F-FLK-01).
-2. **Needs Approval** items in FINDINGS (`file://` bound, `CONFIG_DIR`
-   Setenv, `urlutil` forwarded headers, `Parse` errors, machine ID `0`).
+2. ~~**Needs Approval** items in FINDINGS~~ (v1.1, see
+   [release notes](Documentation/RELEASE_NOTES_1.1.md)).
 3. json v2 on `values` + `configloader` + `print` (tests first).
 4. Remove Deprecated wrappers after a release cycle (`slices`, selected
    `maps` collection helpers, `guid`, `StringsCoalesce`).
