@@ -6,7 +6,10 @@
 version: 2
 updates:
   - package-ecosystem: "gomod"
-    directory: "/" # Location of package manifests
+    directories: # Location of package manifests
+      - "/"
+      - "/configloader/awssm"
+      - "/configloader/gcpsm"
     schedule:
       interval: "weekly"
     groups:

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"database/sql/driver"
 	"encoding/json"
+	jsonv2 "encoding/json/v2"
 	"fmt"
 	"maps"
 	"reflect"
@@ -50,8 +51,33 @@ func FromStruct(value any) MapAny {
 	return res
 }
 
+// FromJSONErr returns map from json encoded object, or an error.
+// Unlike FromJSON, it does not accept arrays and objects with duplicate names.
+// An empty string and null return nil map.
+func FromJSONErr(s string) (MapAny, error) {
+	if s == "" {
+		return nil, nil
+	}
+	var val MapAny
+	if err := jsonv2.Unmarshal([]byte(s), &val); err != nil {
+		return nil, errors.WithMessage(err, "unable to parse JSON")
+	}
+	return val, nil
+}
+
+// FromYAMLErr returns map from yaml encoded mapping, or an error.
+// An empty string returns nil map.
+func FromYAMLErr(s string) (MapAny, error) {
+	var val MapAny
+	if err := yaml.Unmarshal([]byte(s), &val); err != nil {
+		return nil, errors.WithMessage(err, "unable to parse YAML")
+	}
+	return val, nil
+}
+
 // FromJSON returns map from json encoded string,
 // this method does not return value on error, as the value is expected a valid JSON string.
+// See FromJSONErr.
 func FromJSON(s string) MapAny {
 	var val MapAny
 	if s != "" && s != "{}" && s != "[]" && s != "null" {
@@ -68,6 +94,7 @@ func FromJSON(s string) MapAny {
 
 // FromYAML returns map from yaml encoded string,
 // this method does not return value on error, as the value is expected a valid YAML string.
+// See FromYAMLErr.
 func FromYAML(s string) MapAny {
 	var val MapAny
 	if s != "" && s != "{}" && s != "[]" {
@@ -96,7 +123,7 @@ func (c MapAny) To(val any) error {
 	return nil
 }
 
-// JSON returns JSON encoded string
+// JSON returns JSON encoded string. See JSONErr.
 func (c MapAny) JSON() string {
 	if len(c) == 0 {
 		return ""
@@ -108,7 +135,35 @@ func (c MapAny) JSONIndent() string {
 	return JSONIndent(c)
 }
 
-// YAML returns YAML encoded string
+// JSONErr returns JSON encoded string, as JSON does,
+// or an error if the map can't be encoded.
+func (c MapAny) JSONErr() (string, error) {
+	if len(c) == 0 {
+		return "", nil
+	}
+	return JSONErr(c)
+}
+
+// YAMLErr returns YAML encoded string, as YAML does,
+// or an error if the map can't be encoded.
+func (c MapAny) YAMLErr() (res string, err error) {
+	if len(c) == 0 {
+		return "", nil
+	}
+	defer func() {
+		// yaml panics if the type is not supported
+		if r := recover(); r != nil {
+			res, err = "", errors.Errorf("unable to encode YAML: %v", r)
+		}
+	}()
+	raw, err := yaml.Marshal(c)
+	if err != nil {
+		return "", errors.WithMessage(err, "unable to encode YAML")
+	}
+	return string(raw), nil
+}
+
+// YAML returns YAML encoded string. See YAMLErr.
 func (c MapAny) YAML() string {
 	if len(c) == 0 {
 		return ""
@@ -292,14 +347,25 @@ func (c MapAny) GetOrSet(key string, getter func(key string) any) any {
 	return v
 }
 
-// Shrink shrinks the map by removing empty keys
+// Shrink shrinks the map by removing empty keys,
+// false and numeric zeros. See Shrink function.
 func (c MapAny) Shrink() MapAny {
+	return c.shrink(IsEmpty)
+}
+
+// ShrinkKeepZero shrinks the map by removing empty keys,
+// but keeps false and numeric zeros. See ShrinkKeepZero function.
+func (c MapAny) ShrinkKeepZero() MapAny {
+	return c.shrink(isBlank)
+}
+
+func (c MapAny) shrink(isEmpty func(any) bool) MapAny {
 	if c == nil {
 		return nil
 	}
 	res := make(MapAny, len(c))
 	for k, v := range c {
-		sv := Shrink(v)
+		sv := shrink(v, isEmpty)
 		if sv != nil {
 			res[k] = sv
 		}

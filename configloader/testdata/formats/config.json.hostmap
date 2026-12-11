@@ -1,0 +1,6 @@
+# hostmap is always YAML, and the overrides are in any format
+override:
+  host-yaml: override.yaml
+  host-json: override.json
+  host-toml: override.toml
+  host-notfound: notfound.yaml

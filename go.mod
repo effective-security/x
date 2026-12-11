@@ -1,15 +1,13 @@
 module github.com/effective-security/x
 
-go 1.27.2
+go 1.27.5
 
 require (
 	github.com/alecthomas/kong v1.17.0
 	github.com/cockroachdb/errors v1.14.0
-	github.com/deckarep/golang-set v1.8.0
 	github.com/effective-security/xlog v1.0.72
-	github.com/mitchellh/go-homedir v1.1.0
-	github.com/oleiade/reflections v1.1.0
 	github.com/olekukonko/tablewriter v1.1.5
+	github.com/pelletier/go-toml/v2 v2.4.3
 	github.com/stretchr/testify v1.12.1
 	github.com/zeebo/xxh3 v1.2.0
 	go.uber.org/config v1.4.1
@@ -34,7 +32,7 @@ require (
 	github.com/mattn/go-runewidth v0.0.32 // indirect
 	github.com/olekukonko/cat v0.0.0-20250911104152-50322a0618f6 // indirect
 	github.com/olekukonko/errors v1.3.0 // indirect
-	github.com/olekukonko/ll v0.1.9 // indirect
+	github.com/olekukonko/ll v0.1.10 // indirect
 	github.com/pkg/errors v0.9.1 // indirect
 	github.com/rogpeppe/go-internal v1.16.0 // indirect
 	go.uber.org/multierr v1.11.0 // indirect

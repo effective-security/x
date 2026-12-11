@@ -4,10 +4,14 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/cockroachdb/errors"
 	"google.golang.org/protobuf/reflect/protoreflect"
 )
 
-const nameSeparator = ","
+const (
+	nameSeparator = ","
+	flagSeparator = "|"
+)
 
 type ProtoEnum interface {
 	String() string
@@ -59,6 +63,7 @@ func NamesHelpString(vals map[string]int32) string {
 
 // Convert returns enum value from names.
 // If multiple names are provided, the enum value is the bitwise OR of the values.
+// An unknown name is ignored, see ParseStrict.
 func Convert[E Values](names ...string) E {
 	var res E
 	values := res.ValuesMap()
@@ -68,24 +73,35 @@ func Convert[E Values](names ...string) E {
 	return res
 }
 
-// Parse returns enum value from names
+// Parse returns enum value from names separated by | or ,
+// An unknown name is ignored, see ParseStrict.
 func Parse[E Values](val string) E {
+	return Convert[E](splitNames(val)...)
+}
+
+// ParseStrict returns enum value from names, as Parse does, but the spaces
+// around the names are trimmed, and an unknown or empty name is an error.
+// Use it for the values that come from outside, such as user input.
+func ParseStrict[E Values](val string) (E, error) {
 	var res E
 	values := res.ValuesMap()
-
-	var names []string
-	if strings.Contains(val, "|") {
-		names = strings.Split(val, "|")
-	} else if strings.Contains(val, nameSeparator) {
-		names = strings.Split(val, nameSeparator)
-	} else {
-		names = []string{val}
+	for _, name := range splitNames(val) {
+		name = strings.TrimSpace(name)
+		v, ok := values[name]
+		if !ok {
+			return 0, errors.Errorf("unknown value %q, supported: %s", name, NamesHelpString(values))
+		}
+		res |= E(v)
 	}
+	return res, nil
+}
 
-	for _, name := range names {
-		res |= E(values[name])
+// splitNames splits names separated by | or ,
+func splitNames(val string) []string {
+	if strings.Contains(val, flagSeparator) {
+		return strings.Split(val, flagSeparator)
 	}
-	return res
+	return strings.Split(val, nameSeparator)
 }
 
 func SliceNames[E Names](vals []E) []string {

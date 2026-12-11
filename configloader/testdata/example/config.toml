@@ -1,0 +1,7 @@
+environment = "dev"
+name = "orders-${ENVIRONMENT}"
+log_dir = "${EXAMPLE_LOGS}/orders"
+
+[db]
+url = "postgres://orders:${secret://orders-db#password}@${ENVIRONMENT}.db:5432/orders"
+max_conns = 10

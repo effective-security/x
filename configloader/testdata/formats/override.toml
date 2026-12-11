@@ -1,0 +1,11 @@
+# The same override as override.yaml and override.json
+environment = "prod"
+# a list is replaced
+tags = ["${ENVIRONMENT}"]
+
+# a map is merged
+[server]
+port = 9090
+
+[limits]
+disk = 10

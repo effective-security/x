@@ -1,0 +1,29 @@
+# The same config as config.json and config.toml
+environment: test
+service: porto/pod 😀
+id: 9007199254740993
+ratio: 0.5
+enabled: true
+answer: "yes"
+started: 2026-01-02T03:04:05Z
+timeout: 30s
+tags:
+  - ${ENVIRONMENT}
+  - ${FMT_ZONE}
+server:
+  host: ${ENVIRONMENT}.local
+  port: 8080
+limits:
+  cpu: 2
+  mem: 512
+backends:
+  - name: b1
+    url: https://b1.${ENVIRONMENT}/
+  - name: b2
+    url: https://b2.${ENVIRONMENT}/
+extra:
+  text: ${ENVIRONMENT_UPPERCASE}
+  list:
+    - ${ENVIRONMENT}
+    - key: ${ENVIRONMENT}
+client_secret: secret://svc-${ENVIRONMENT}

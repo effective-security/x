@@ -129,3 +129,23 @@ func receiveSignal(t *testing.T, signal <-chan struct{}) {
 		require.FailNow(t, "timed out waiting for signal")
 	}
 }
+
+func TestNewReloader_Invalid(t *testing.T) {
+	tcases := []struct {
+		name     string
+		file     string
+		interval time.Duration
+		err      string
+	}{
+		{name: "no file", interval: time.Second, err: "file path is required"},
+		{name: "zero", file: "f.txt", err: "check interval must be positive: 0s"},
+		{name: "negative", file: "f.txt", interval: -time.Second, err: "check interval must be positive: -1s"},
+	}
+	for _, tc := range tcases {
+		t.Run(tc.name, func(t *testing.T) {
+			r, err := NewReloader(tc.file, tc.interval, func(string, time.Time) {})
+			assert.EqualError(t, err, tc.err)
+			assert.Nil(t, r)
+		})
+	}
+}

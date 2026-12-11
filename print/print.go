@@ -12,85 +12,101 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/cockroachdb/errors"
 	"github.com/effective-security/x/slices"
 	"github.com/olekukonko/tablewriter"
 	"gopkg.in/yaml.v3"
 )
 
-var (
-	printRegistry = make(map[reflect.Type]CustomFn)
-	registryMutex sync.RWMutex
+const (
+	formatYAML = "yaml"
+	formatJSON = "json"
 )
 
 // CustomFn is a custom print function for a specific type.
 // It takes precedence over the default print functions.
 type CustomFn func(io.Writer, any)
 
+// Printer is implemented by the types that print themselves
 type Printer interface {
 	Print(w io.Writer)
 }
 
+// Registry has custom print functions for specific types. The zero value is
+// an empty registry, ready to use. It's safe for concurrent use.
+//
+// The functions of the package, such as RegisterType and Print, use the
+// registry of the process. Use own Registry to have different functions for
+// the same type, or not to affect other packages.
+type Registry struct {
+	lock  sync.RWMutex
+	types map[reflect.Type]CustomFn
+}
+
+var defaultRegistry Registry
+
 // RegisterType allows registering a custom print function for a specific type.
-func RegisterType(typ any, printFunc CustomFn) {
-	registryMutex.Lock()
-	defer registryMutex.Unlock()
-	printRegistry[reflect.TypeOf(typ)] = printFunc
+func (r *Registry) RegisterType(typ any, printFunc CustomFn) {
+	r.lock.Lock()
+	defer r.lock.Unlock()
+	if r.types == nil {
+		r.types = make(map[reflect.Type]CustomFn)
+	}
+	r.types[reflect.TypeOf(typ)] = printFunc
 }
 
 // FindRegistered finds a custom print function for a specific value.
-func FindRegistered(val any) (CustomFn, bool) {
-	registryMutex.RLock()
-	defer registryMutex.RUnlock()
-	res, ok := printRegistry[reflect.TypeOf(val)]
-	return res, ok
+func (r *Registry) FindRegistered(val any) (CustomFn, bool) {
+	return r.FindRegisteredType(reflect.TypeOf(val))
 }
 
 // FindRegisteredType finds a custom print function for a specific type.
-func FindRegisteredType(typ reflect.Type) (CustomFn, bool) {
-	registryMutex.RLock()
-	defer registryMutex.RUnlock()
-	res, ok := printRegistry[typ]
+func (r *Registry) FindRegisteredType(typ reflect.Type) (CustomFn, bool) {
+	r.lock.RLock()
+	defer r.lock.RUnlock()
+	res, ok := r.types[typ]
 	return res, ok
 }
 
-// JSON prints value to out
-func JSON(w io.Writer, value any) {
-	json, _ := json.MarshalIndent(value, "", "\t")
-	_, _ = w.Write(json)
-	_, _ = w.Write([]byte{'\n'})
-}
-
-// Yaml prints value  to out
-func Yaml(w io.Writer, value any) {
-	y, _ := yaml.Marshal(value)
-	_, _ = w.Write(y)
-}
-
-// Object prints value to out in format
-func Object(w io.Writer, format string, value any) {
-	if format == "yaml" {
-		Yaml(w, value)
-	} else if format == "json" {
-		JSON(w, value)
-	} else if printFunc, found := FindRegistered(value); found {
+// printCustom returns false if the value does not have a custom print function
+func (r *Registry) printCustom(w io.Writer, value any) bool {
+	if printFunc, found := r.FindRegistered(value); found {
 		printFunc(w, value)
-	} else if pr, ok := value.(Printer); ok {
+		return true
+	}
+	if pr, ok := value.(Printer); ok {
 		pr.Print(w)
-	} else {
+		return true
+	}
+	return false
+}
+
+// Object prints value to out in format, and ignores the errors.
+func (r *Registry) Object(w io.Writer, format string, value any) {
+	if format == formatYAML {
+		Yaml(w, value)
+	} else if format == formatJSON || !r.printCustom(w, value) {
 		// Default to JSON
 		JSON(w, value)
 	}
 }
 
-// Print value
-func Print(w io.Writer, value any) {
-	if printFunc, found := FindRegistered(value); found {
-		printFunc(w, value)
-		return
+// ObjectErr prints value to out in format, or returns an error.
+// The errors of custom print functions are not known.
+func (r *Registry) ObjectErr(w io.Writer, format string, value any) error {
+	if format == formatYAML {
+		return YamlErr(w, value)
 	}
+	if format == formatJSON || !r.printCustom(w, value) {
+		// Default to JSON
+		return JSONErr(w, value)
+	}
+	return nil
+}
 
-	if pr, ok := value.(Printer); ok {
-		pr.Print(w)
+// Print value
+func (r *Registry) Print(w io.Writer, value any) {
+	if r.printCustom(w, value) {
 		return
 	}
 
@@ -102,6 +118,79 @@ func Print(w io.Writer, value any) {
 	default:
 		JSON(w, value)
 	}
+}
+
+// RegisterType allows registering a custom print function for a specific type,
+// in the registry of the process. See Registry.
+func RegisterType(typ any, printFunc CustomFn) {
+	defaultRegistry.RegisterType(typ, printFunc)
+}
+
+// FindRegistered finds a custom print function for a specific value.
+func FindRegistered(val any) (CustomFn, bool) {
+	return defaultRegistry.FindRegistered(val)
+}
+
+// FindRegisteredType finds a custom print function for a specific type.
+func FindRegisteredType(typ reflect.Type) (CustomFn, bool) {
+	return defaultRegistry.FindRegisteredType(typ)
+}
+
+// JSON prints value to out, and ignores the errors. See JSONErr.
+func JSON(w io.Writer, value any) {
+	json, _ := json.MarshalIndent(value, "", "\t")
+	_, _ = w.Write(json)
+	_, _ = w.Write([]byte{'\n'})
+}
+
+// JSONErr prints value to out, or returns an error.
+// Nothing is printed, if the value can't be encoded.
+func JSONErr(w io.Writer, value any) error {
+	data, err := json.MarshalIndent(value, "", "\t")
+	if err != nil {
+		return errors.WithMessage(err, "unable to encode JSON")
+	}
+	_, err = w.Write(append(data, '\n'))
+	return errors.WithMessage(err, "unable to print")
+}
+
+// Yaml prints value to out, and ignores the errors. See YamlErr.
+func Yaml(w io.Writer, value any) {
+	y, _ := yaml.Marshal(value)
+	_, _ = w.Write(y)
+}
+
+// YamlErr prints value to out, or returns an error.
+// Nothing is printed, if the value can't be encoded.
+func YamlErr(w io.Writer, value any) (err error) {
+	defer func() {
+		// yaml panics if the type is not supported
+		if r := recover(); r != nil {
+			err = errors.Errorf("unable to encode YAML: %v", r)
+		}
+	}()
+	data, err := yaml.Marshal(value)
+	if err != nil {
+		return errors.WithMessage(err, "unable to encode YAML")
+	}
+	_, err = w.Write(data)
+	return errors.WithMessage(err, "unable to print")
+}
+
+// Object prints value to out in format, and ignores the errors. See ObjectErr.
+func Object(w io.Writer, format string, value any) {
+	defaultRegistry.Object(w, format, value)
+}
+
+// ObjectErr prints value to out in format, or returns an error.
+// The errors of custom print functions are not known.
+func ObjectErr(w io.Writer, format string, value any) error {
+	return defaultRegistry.ObjectErr(w, format, value)
+}
+
+// Print value
+func Print(w io.Writer, value any) {
+	defaultRegistry.Print(w, value)
 }
 
 // Strings prints strings
