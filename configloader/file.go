@@ -14,8 +14,9 @@ import (
 // for example to a device, can't exhaust the memory.
 const maxFileSize = 16 << 20
 
-// FileReader reads a file for file:// values.
-// See FilesIn, Factory.WithFileReader and Expander.ReadFile.
+// FileReader reads a file by its name, and returns all of its content.
+// It's used for file:// values, see FilesIn, Factory.WithFileReader and
+// Expander.ReadFile, and for config files, see Factory.WithConfigReader.
 type FileReader func(name string) ([]byte, error)
 
 // FilesIn returns FileReader that reads only the files in the specified

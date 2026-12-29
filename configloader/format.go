@@ -1,10 +1,10 @@
 package configloader
 
 import (
+	"bytes"
 	"encoding/json"
 	"encoding/json/jsontext"
 	jsonv2 "encoding/json/v2"
-	"os"
 	"path/filepath"
 	"strings"
 
@@ -40,9 +40,10 @@ func fileExt(file string) string {
 	return strings.ToLower(filepath.Ext(file))
 }
 
-// configSource returns a source for the YAML provider. JSON and TOML files
-// are decoded first, so that they merge with a file in any other format.
-func configSource(file string) (yamlcfg.YAMLOption, error) {
+// configSource returns a source for the YAML provider from the content of the
+// file. JSON and TOML are decoded first, so that they merge with a file in any
+// other format.
+func configSource(file string, data []byte) (yamlcfg.YAMLOption, error) {
 	var decode func(string, []byte) (any, error)
 
 	switch fileExt(file) {
@@ -51,13 +52,9 @@ func configSource(file string) (yamlcfg.YAMLOption, error) {
 	case extTOML:
 		decode = decodeTOML
 	default:
-		return yamlcfg.File(file), nil
+		return yamlcfg.Source(bytes.NewReader(data)), nil
 	}
 
-	data, err := os.ReadFile(file)
-	if err != nil {
-		return nil, errors.WithMessage(err, "unable to read file")
-	}
 	tree, err := decode(file, data)
 	if err != nil {
 		return nil, err

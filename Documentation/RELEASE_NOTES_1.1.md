@@ -195,6 +195,7 @@ risk **remains** until you use the option:
 | Package | Risk | Option |
 | ------- | ---- | ------ |
 | configloader | `file://` can read any file | [`WithFileReader(FilesIn(...))`](#configloader-restrict-files) |
+| configloader | A config file can be a pipe, or of any size | [`WithConfigReader`](../configloader/README.md#check-the-config-files) |
 | configloader | The first `Load` sets `MYAPP_CONFIG_DIR` in ENV of the process | None, set it before `Load` to have your value |
 | urlutil | `GetPublicEndpointURL` trusts the headers | [`PublicEndpoint`](#8-public-url) |
 | print, values, enum | The functions that ignore errors | [The same with errors](#all-new-functions) |
@@ -260,6 +261,8 @@ restricts only `file://`, and not `env://` and `secret://`.
 | Package | New | Use it instead of |
 | ------- | --- | ----------------- |
 | configloader | `Factory.WithFileReader`, `FilesIn` | unlimited `file://` |
+| configloader | `Factory.WithConfigReader` | a check of the config files by name before `Load` |
+| configloader | `UnmarshalData` | `Unmarshal`, if the file is already read |
 | configloader | `Expander.ResolveValue`, `Expander.UnmarshalAndExpand` | the global `SecretProviderInstance` |
 | enum | `ParseStrict` | `Parse`, for user input: it ignores unknown names |
 | netutil | `ReservePort` | `FindFreePort`: the port can be taken by another process |
