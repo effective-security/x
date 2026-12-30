@@ -8,6 +8,7 @@ and secrets.
 - [How a config is loaded](#how-a-config-is-loaded)
 - [File formats](#file-formats)
 - [Overrides](#overrides)
+- [Check the config files](#check-the-config-files)
 - [Values](#values)
   - [Variables: `${NAME}`](#variables-name)
   - [Sources: `env://`, `file://`, `secret://`](#sources-env-file-secret)
@@ -206,6 +207,51 @@ A relative name is looked up in `searchDirs`. The file must exist.
 f.WithEnvironment("prod")
 ```
 
+## Check the config files
+
+By default, the config, its hostmap and the overrides are read as they are: a
+read of a pipe waits for its writer, and a file of any size is loaded. A check
+before `Load` is not enough, as the file can be replaced after it. Instead,
+check the file that is open, and return its content:
+
+```go
+const maxConfig = 1 << 20
+
+f.WithConfigReader(func(name string) ([]byte, error) {
+	// O_NONBLOCK: do not wait for the writer of a pipe
+	file, err := os.OpenFile(name, os.O_RDONLY|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+
+	info, err := file.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, errors.Errorf("not a regular file: %s", name)
+	}
+	data, err := io.ReadAll(io.LimitReader(file, maxConfig+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > maxConfig {
+		return nil, errors.Errorf("file is too large: %s", name)
+	}
+	return data, nil
+})
+```
+
+The reader is called with the absolute name of each file, and the returned
+content is parsed. It's called once for each, or twice for a file that is both
+the override of the host and the one from `WithOverride`. Only the override of the current host is read, not
+all of the files in the hostmap. For a hostmap that does not exist, the error
+must match `fs.ErrNotExist`, as the errors of `os` do.
+
+It does not apply to `file://` values, which have
+[their own reader](#restrict-the-files).
+
 ## Values
 
 The strings are expanded in the fields of structs, lists and map values, at
@@ -299,7 +345,8 @@ f.WithFileReader(configloader.FilesIn("/etc/myapp", "/run/secrets"))
 
 A path outside of the folders, also by `..` or a symbolic link, is an error.
 `FilesIn()` without folders does not allow any file. It restricts `file://`
-values only, and not the config and its overrides.
+values only, and not the config and its overrides, see
+[Check the config files](#check-the-config-files).
 
 > Never resolve a value from a request of a user by `ResolveValue`,
 > `ExpandAll`, etc.: it can read the files, the environment variables and the
@@ -405,6 +452,10 @@ To load a file without search folders, overrides and strict mode:
 ```go
 // load only
 err := configloader.Unmarshal("clients.toml", &clients)
+
+// load from the content that is already read: the name is for the format and
+// the errors, and the file is not opened
+err := configloader.UnmarshalData("clients.toml", data, &clients)
 
 // load and expand
 configloader.SecretProviderInstance = secrets

@@ -109,24 +109,30 @@ func (f *Expander) UnmarshalAndExpand(file string, v any) error {
 // Unmarshal loads JSON, TOML or YAML file to an interface, without expansion.
 // The format is selected by the file extension: .json, .toml, or YAML for any other.
 // JSON uses `json` tags, TOML and YAML use `yaml` tags.
+// If the file is already open, or must be checked, then read it and use UnmarshalData.
 func Unmarshal(file string, v any) error {
-	b, err := os.ReadFile(file)
+	data, err := os.ReadFile(file)
 	if err != nil {
-		return errors.WithMessagef(err, "unable to read file")
+		return errors.WithMessage(err, "unable to read file")
 	}
+	return UnmarshalData(file, data, v)
+}
 
-	switch fileExt(file) {
+// UnmarshalData loads the content of JSON, TOML or YAML file to an interface,
+// as Unmarshal does, without reading the file. The name selects the format by
+// its extension, and is used in the errors; the file is not opened, and may
+// not exist. To expand the values, call Expander.ExpandAll after it.
+func UnmarshalData(name string, data []byte, v any) error {
+	switch fileExt(name) {
 	case extJSON:
-		err = json.Unmarshal(b, v)
-		if err != nil {
-			return errors.WithMessagef(err, "unable parse JSON: %s", file)
+		if err := json.Unmarshal(data, v); err != nil {
+			return errors.WithMessagef(err, "unable parse JSON: %s", name)
 		}
 	case extTOML:
-		return unmarshalTOML(file, b, v)
+		return unmarshalTOML(name, data, v)
 	default:
-		err = yaml.Unmarshal(b, v)
-		if err != nil {
-			return errors.WithMessagef(err, "unable parse YAML: %s", file)
+		if err := yaml.Unmarshal(data, v); err != nil {
+			return errors.WithMessagef(err, "unable parse YAML: %s", name)
 		}
 	}
 	return nil

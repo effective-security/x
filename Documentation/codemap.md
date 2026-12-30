@@ -25,6 +25,8 @@ own `go.mod` gets the same tag with the prefix: `configloader/awssm/v1.1.5`.
 | YAML/JSON/TOML config load with env interpolation    | [`configloader/configloader.go`](../configloader/configloader.go)                                        |
 | `${VAR}`, `env://`, `file://`, `secret://` expansion | [`configloader/expand.go`](../configloader/expand.go), [`configloader/load.go`](../configloader/load.go) |
 | Host-specific config override (`.hostmap`)           | [`configloader/configloader.go`](../configloader/configloader.go) `Factory.hostOverride`                 |
+| Check config files as they are read, no reopen       | [`configloader/configloader.go`](../configloader/configloader.go) `Factory.WithConfigReader`             |
+| Unmarshal the content of a file that is already read | [`configloader/load.go`](../configloader/load.go) `UnmarshalData`                                        |
 | Restrict or limit `file://`, atomic write of a file  | [`configloader/file.go`](../configloader/file.go) `FilesIn`, `writeConfigFile`                           |
 | Marshal/unmarshal JSON, TOML or YAML file            | [`configloader/load.go`](../configloader/load.go) `Unmarshal`, `Marshal`                                 |
 | Config file format by extension, TOML/JSON to YAML   | [`configloader/format.go`](../configloader/format.go)                                                    |
@@ -87,11 +89,11 @@ expand `${VAR}` and `env://` / `file://` / `secret://` values.
 
 | File                                                 | Owns                                                                                                                                                                |
 | ---------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| [`configloader.go`](../configloader/configloader.go) | `Factory`, `NewFactory`, `Load`, `LoadForHostName`, `WithOverride`, `WithEnvironment`, `WithSecretProvider`, `WithFileReader`, `ResolveConfigFile`, `GetAbsFilename`, hostmap overlay |
+| [`configloader.go`](../configloader/configloader.go) | `Factory`, `NewFactory`, `Load`, `LoadForHostName`, `WithOverride`, `WithEnvironment`, `WithSecretProvider`, `WithFileReader`, `WithConfigReader`, `ResolveConfigFile`, `GetAbsFilename`, hostmap overlay |
 | [`expand.go`](../configloader/expand.go)             | `Expander`, `ExpandAll`, `${}` substitution                                                                                                                         |
 | [`file.go`](../configloader/file.go)                 | `FileReader`, `FilesIn`, size limit of `file://`, atomic write for `Marshal`                                                                                        |
 | [`format.go`](../configloader/format.go)             | Format by file extension, `configSource` for `Factory.load`, TOML for `Unmarshal` / `Marshal`                                                                       |
-| [`load.go`](../configloader/load.go)                 | `SecretProvider`, `ResolveValue*`, `Expander.ResolveValue`, `Unmarshal`, `UnmarshalAndExpand`, `Marshal`, source prefixes                                                                    |
+| [`load.go`](../configloader/load.go)                 | `SecretProvider`, `ResolveValue*`, `Expander.ResolveValue`, `Unmarshal`, `UnmarshalData`, `UnmarshalAndExpand`, `Marshal`, source prefixes                                                                    |
 
 **Entry points:** `NewFactory(nodeInfo, searchDirs, envPrefix)`, then
 `Load(configFile, &cfg)`. `nodeInfo` may be nil (uses `netutil.NewNodeInfo`).
@@ -120,6 +122,11 @@ expand `${VAR}` and `env://` / `file://` / `secret://` values.
 - EOL at the end of a `file://` value is removed. A file is limited to 16 MB;
   any path can be read, unless `Factory.WithFileReader` / `Expander.ReadFile`
   is set, for example to `FilesIn(dirs...)`.
+- `Factory.WithConfigReader` reads the config, its hostmap and the applied
+  overrides by their absolute names, once for each use in a load; the factory
+  never opens them itself. The reader must check the open file, not its name. A missing hostmap must match `fs.ErrNotExist`. By default
+  it's `os.ReadFile`, without a limit. It's independent of `WithFileReader`.
+- `UnmarshalData` never opens the file: the name is for the format and errors.
 - Strings are expanded in structs, slices, arrays, interfaces and map values
   (by copying them out and writing back). Map keys and unexported fields are
   not changed.

@@ -46,8 +46,9 @@ type Factory struct {
 	searchDirs  []string
 	user        *string
 
-	secrets  SecretProvider
-	readFile FileReader
+	secrets      SecretProvider
+	readFile     FileReader
+	configReader FileReader
 }
 
 // exportedDirs has the values of CONFIG_DIR variables set by Load,
@@ -86,9 +87,36 @@ func (f *Factory) WithSecretProvider(p SecretProvider) *Factory {
 
 // WithFileReader allows to restrict the files that file:// values can read,
 // see FilesIn. By default, any file can be read.
+// It's not used for the config files, see WithConfigReader.
 func (f *Factory) WithFileReader(r FileReader) *Factory {
 	f.readFile = r
 	return f
+}
+
+// WithConfigReader allows to check the config files as they are read, for
+// example to refuse a pipe or a large file. The reader is called with the
+// absolute name of the config, of its hostmap, and of each override that is
+// applied. It's called once for each of them, or twice for a file that is both
+// the override of the host and the one of WithOverride. The content that it
+// returns is parsed, and the factory does not open the files itself.
+//
+// The reader must open the file once, and check the open file and not its
+// name: otherwise the file can be replaced between the check and the read.
+//
+// The hostmap is optional: the reader must return an error that matches
+// fs.ErrNotExist if the file does not exist. By default, or if r is nil, the
+// files are read by os.ReadFile, without a limit.
+func (f *Factory) WithConfigReader(r FileReader) *Factory {
+	f.configReader = r
+	return f
+}
+
+// readConfig reads a config file, a hostmap or an override
+func (f *Factory) readConfig(name string) ([]byte, error) {
+	if f.configReader != nil {
+		return f.configReader(name)
+	}
+	return os.ReadFile(name)
 }
 
 // WithOverride allows to specify additional override config file.
@@ -272,7 +300,11 @@ func (f *Factory) load(configFilename, hostnameOverride, baseDir string, config 
 
 	ops := make([]yamlcfg.YAMLOption, 0, len(files))
 	for _, file := range files {
-		src, err := configSource(file)
+		data, err := f.readConfig(file)
+		if err != nil {
+			return errors.Wrap(err, "failed to load configuration: unable to read file")
+		}
+		src, err := configSource(file, data)
 		if err != nil {
 			return errors.WithMessage(err, "failed to load configuration")
 		}
@@ -298,7 +330,7 @@ func (f *Factory) load(configFilename, hostnameOverride, baseDir string, config 
 //  2. the value of {envPrefix}HOSTNAME environment variable, if not ""
 //  3. the OS supplied hostname
 func (f *Factory) hostOverride(configFilename, hostnameOverride, baseDir string) (string, error) {
-	hmapraw, err := os.ReadFile(configFilename + hostmapSuffix)
+	hmapraw, err := f.readConfig(configFilename + hostmapSuffix)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return "", nil
